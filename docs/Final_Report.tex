@@ -1,0 +1,359 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{tgheros}
+\usepackage{tgtermes}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{microtype}
+\linespread{1.12}
+\setlength{\parskip}{4pt}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{float}
+\usepackage{titlesec}
+\usepackage{amsmath}
+
+\definecolor{primary}{HTML}{1E3A8A}
+\definecolor{accent}{HTML}{2563EB}
+\definecolor{slate}{HTML}{334155}
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{codeborder}{HTML}{CBD5E1}
+\definecolor{passgreen}{HTML}{15803D}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=primary,
+    urlcolor=accent,
+    pdftitle={Project 28: Kafka-Inspired Distributed Event Log - Final Report},
+    pdfauthor={Vipin Yadav}
+}
+
+\titleformat{\section}{\Large\bfseries\color{primary}}{\thesection}{0.75em}{}[\titlerule]
+\titleformat{\subsection}{\large\bfseries\color{slate}}{\thesubsection}{0.6em}{}
+
+\lstset{
+    backgroundcolor=\color{codebg},
+    frame=single,
+    rulecolor=\color{codeborder},
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    showstringspaces=false,
+    columns=flexible,
+    keepspaces=true,
+    aboveskip=8pt,
+    belowskip=8pt
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\color{slate}Project \#28: Kafka-Inspired Distributed Event Log}
+\rhead{\small\color{slate}Team No. 3}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+% ---------------------------------------------------------
+% TITLE BLOCK
+% ---------------------------------------------------------
+\begin{titlepage}
+    \centering
+    \vspace*{1.2cm}
+    {\color{accent}\rule{\linewidth}{2pt}}\\[0.5cm]
+    {\small\bfseries\color{slate} DISTRIBUTED SYSTEMS PROJECT REPORT \quad|\quad PROJECT \#28}\\[0.4cm]
+    {\Huge\bfseries\color{primary} Kafka-Inspired Distributed Event Log}\\[0.4cm]
+    {\large\color{slate} Design, Implementation, Fault-Tolerance Verification, and Performance Evaluation}\\[0.5cm]
+    {\color{accent}\rule{\linewidth}{2pt}}\\[1.8cm]
+
+    \begin{tabular}{rl}
+        \textbf{Team Number:} & Team No. 3 \\[0.25cm]
+        \textbf{Team Member:} & Vipin Yadav \\[0.25cm]
+        \textbf{Tech Stack:} & Go 1.23, gRPC, Protocol Buffers, Python 3, Docker Compose \\[0.25cm]
+        \textbf{Deliverables:} & Source Code, README, Automated Verification Suite, Final Report, Presentation
+    \end{tabular}
+
+    \vfill
+    \begin{figure}[H]
+        \centering
+        \includegraphics[width=0.92\linewidth]{docs/diagrams/architecture.png}
+    \end{figure}
+    \vfill
+    {\small\color{slate} December 2026}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ---------------------------------------------------------
+% 1. EXECUTIVE SUMMARY
+% ---------------------------------------------------------
+\section{Executive Summary}
+Modern data-intensive applications require durable, ordered, and fault-tolerant event streaming backbones. \textbf{Kafka-Lite} is a miniature distributed commit-log and event streaming system built from scratch in \textbf{Go} and \textbf{Python}, inspired by the core internal mechanisms of Apache Kafka.
+
+The system implements a multi-broker cluster coordinated by an ownership and metadata service. Topics are divided into ordered, partitioned, append-only logs persisted to disk as segmented binary files with sparse offset indexes and Castagnoli CRC32 checksums. Producers route events deterministically using key hashing to guarantee strict per-key ordering, while brokers replicate data across In-Sync Replicas (ISR) and maintain a High Watermark (HW) so consumers never observe uncommitted data. To eliminate split-brain hazards during crashes or network isolation, leader ownership is governed by time-bounded leases and monotonically increasing \textbf{Leader Epochs}.
+
+All stated project goals and expected outcomes have been implemented and verified through unit tests, fault-injection chaos scripts, and performance benchmarks.
+
+% ---------------------------------------------------------
+% 2. SYSTEM ARCHITECTURE
+% ---------------------------------------------------------
+\section{System Architecture}
+The cluster consists of three primary layers communicating over \textbf{gRPC} and \textbf{Protocol Buffers} (\texttt{api/proto/eventlog.proto}):
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\linewidth]{docs/diagrams/architecture.png}
+    \caption{Kafka-Lite cluster architecture showing client produce/fetch paths, leader-follower replication, and consensus-backed ownership leases.}
+    \label{fig:arch}
+\end{figure}
+
+\subsection{Component Responsibilities}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Ownership \& Consensus Coordinator (\texttt{pkg/consensus/coordinator.go}):} Acts as the single source of truth for cluster membership, topic/partition topology, leader leases (2000ms TTL), monotonically incrementing epochs, consumer group membership, and durable committed offsets.
+    \item \textbf{Broker Nodes (\texttt{pkg/broker/broker.go}):} Stateful storage and RPC servers (\texttt{broker-1}, \texttt{broker-2}, \texttt{broker-3}). Each broker hosts assigned partition leaders and followers, validates epoch numbers on incoming writes, runs background follower synchronization loops, and advances the High Watermark as replicas acknowledge writes.
+    \item \textbf{Segmented Storage Engine (\texttt{pkg/storage/}):} Persists records on local disk using length-prefixed frames, CRC32 integrity verification, segment rolling, and sparse binary-search offset indexing.
+    \item \textbf{Producer \& Consumer SDKs (\texttt{pkg/client/}, \texttt{tests/client.py}):} Client libraries supporting FNV-1a key-to-partition hashing, metadata caching, automatic failover retries, group joining/heartbeats, and offset commits.
+    \item \textbf{CLI \& Orchestration (\texttt{cmd/cli/}, \texttt{scripts/cluster.py}, \texttt{docker-compose.yml}):} Tools for topic creation, cluster inspection, interactive producing/consuming, and multi-node deployment.
+\end{itemize}
+
+\subsection{gRPC Service Contracts}
+Two gRPC services are defined in \texttt{api/proto/eventlog.proto}:
+\begin{itemize}[leftmargin=1.5em]
+    \item \texttt{BrokerService}: Exposes \texttt{Produce}, \texttt{Fetch}, \texttt{SyncReplica}, and \texttt{AckReplica}.
+    \item \texttt{OwnershipService}: Exposes \texttt{RegisterBroker}, \texttt{BrokerHeartbeat}, \texttt{GetClusterMetadata}, \texttt{CreateTopic}, \texttt{AcquireLease}, and consumer group RPCs (\texttt{JoinGroup}, \texttt{HeartbeatGroup}, \texttt{LeaveGroup}, \texttt{CommitOffset}, \texttt{FetchOffset}).
+\end{itemize}
+
+% ---------------------------------------------------------
+% 3. DESIGN DECISIONS & IMPLEMENTATION DETAILS
+% ---------------------------------------------------------
+\section{Core Design Decisions \& Implementation}
+
+\subsection{Segmented Disk Storage \& Sparse Offset Index}
+Rather than storing an entire partition in a single unbounded file, \texttt{pkg/storage/partition.go} splits each partition log into fixed-capacity segments (default \texttt{MaxSegmentBytes} = 10\,MB), named by their 20-digit zero-padded base offset (e.g., \texttt{00000000000000000000.log}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.96\linewidth]{docs/diagrams/storage_layout.png}
+    \caption{Segmented commit log directory layout, sparse index mapping, and on-disk binary record frame.}
+    \label{fig:storage}
+\end{figure}
+
+Key storage design choices include:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Data Integrity (CRC32-C):} Every record written by \texttt{EncodeRecord} (\texttt{pkg/storage/record.go}) prefixes a 4-byte Castagnoli CRC32 checksum computed over the payload length, 64-bit offset, 64-bit nanosecond timestamp, key, and value. On startup recovery, \texttt{Segment.recover()} scans the active segment and safely truncates any incomplete tail writes caused by a power loss or \texttt{SIGKILL}.
+    \item \textbf{Sparse Index Binary Search:} \texttt{pkg/storage/index.go} writes one 16-byte index entry (\texttt{Offset:8B, BytePos:8B}) every 4\,KB of log data (\texttt{IndexIntervalBytes}). Lookups run a binary search directly on the index file to locate the nearest byte offset $\le \text{targetOffset}$ in $O(\log M)$ time, followed by a bounded sequential scan.
+    \item \textbf{Durability via \texttt{fsync}:} When \texttt{FsyncOnCommit} is enabled, \texttt{PartitionLog.Append} flushes the active segment via \texttt{os.File.Sync()} before acknowledging a write, guaranteeing persistence across abrupt process kills.
+\end{itemize}
+
+\subsection{Key-Based Producer Routing}
+To preserve strict per-key ordering without sacrificing horizontal partition scalability, producers compute:
+\[
+\text{partition\_id} = \text{FNV-1a}_{32}(\text{key}) \bmod N_{\text{partitions}}
+\]
+All records sharing the same key deterministically map to the same partition and receive strictly monotonic offsets. Unkeyed records default to partition 0.
+
+\subsection{Leader/Follower Replication, ISR, and High Watermark}
+Each partition has one leader and $RF - 1$ followers placed round-robin across live brokers.
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Replication Loop:} Each follower runs \texttt{runFollowerSyncLoop} (polling every 50\,ms by default), calling \texttt{SyncReplica} from its local Log End Offset (LEO) with \texttt{allowUncommitted = true} to copy uncommitted entries from the leader.
+    \item \textbf{Watermark Advancement:} After appending replicated entries locally, the follower calls \texttt{AckReplica}. The leader tracks each follower's acked offset in \texttt{FollowerAcks} and sets the \textbf{High Watermark (HW)} to $\min(\text{leaderLEO}-1, \min_{f \in \text{ISR}} \text{ack}[f])$.
+    \item \textbf{Read Isolation:} Client \texttt{Fetch} requests invoke \texttt{PartitionLog.Read(..., allowUncommitted=false)}, which strictly caps returned records at \texttt{offset <= HW}. Consumers never read records that have not been durably replicated across the ISR.
+\end{itemize}
+
+\subsection{Consensus-Backed Ownership \& Epoch Fencing}
+Distributed logs suffer from split-brain if a partitioned or paused leader resumes accepting writes after a replacement leader has been elected. Kafka-Lite prevents this via \textbf{leases + epoch fencing}:
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.96\linewidth]{docs/diagrams/epoch_fencing.png}
+    \caption{Leader isolation, lease expiration, epoch increment, and rejection of stale-epoch writes.}
+    \label{fig:fencing}
+\end{figure}
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item Brokers renew their heartbeat and partition leases every 500\,ms against a 2000\,ms lease TTL.
+    \item If a leader crashes or freezes, its heartbeat/lease expires. The coordinator's monitor loop removes it from the ISR, promotes an alive ISR replica, and increments \texttt{LeaderEpoch} (e.g., $1 \to 2$).
+    \item Every \texttt{ProduceRequest} carries the producer's known \texttt{leader\_epoch}. On arrival, \texttt{BrokerServer.Produce} checks both \texttt{lp.Role == RoleLeader} and \texttt{req.LeaderEpoch >= lp.LeaderEpoch}. Any stale-epoch request is rejected with \texttt{NOT\_LEADER} or \texttt{FENCED\_LEADER\_EPOCH}, forcing clients to refresh metadata and route to the authoritative epoch-2 leader.
+\end{enumerate}
+
+\subsection{Consumer Groups, Rebalancing, and Durable Offsets}
+Consumer coordination is built into \texttt{OwnershipService} and \texttt{pkg/client/consumer.go}:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Group Membership \& Rebalancing:} When a consumer calls \texttt{JoinGroup}, \texttt{LeaveGroup}, or misses heartbeats past \texttt{GroupTimeout}, the coordinator increments \texttt{GenerationID} and redistributes topic partitions round-robin across active group members. Heartbeat responses notify existing members via \texttt{NeedsRebalance = true}.
+    \item \textbf{Durable Offset Tracking:} Consumers commit processed offsets via \texttt{CommitOffset(group, topic, partition, offset)}. On restart or rebalance, the newly assigned consumer calls \texttt{FetchOffset} and resumes reading from \texttt{committed\_offset + 1}.
+\end{itemize}
+
+\subsection{Stated Delivery and Ordering Guarantees}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Delivery Semantics:} The system provides \textbf{at-least-once delivery}. Committed records (at or below HW) are never lost across single-broker failovers; if a consumer crashes after processing a record but before committing its offset, the restarted consumer will re-read from the last committed offset (possible duplicate).
+    \item \textbf{Ordering Guarantee:} \textbf{Strict total ordering within each partition} (ordered monotonically by offset). There is no global ordering guarantee across different partitions.
+    \item \textbf{Ownership Safety:} \textbf{At most one active owner per partition} at any time, enforced via lease expiration and epoch fencing.
+\end{itemize}
+
+% ---------------------------------------------------------
+% 4. VERIFICATION, FAULT INJECTION & DEMO
+% ---------------------------------------------------------
+\section{Verification, Fault-Injection Tests \& Short Demo}
+
+\subsection{Unit \& End-to-End Chaos Test Results}
+Both Go unit tests (\texttt{go test -v ./...}) and Python end-to-end fault-injection tests (\texttt{tests/run\_all\_tests.py}) were executed against the compiled binaries on a 3-broker + 1-coordinator cluster.
+
+\begin{table}[H]
+\centering
+\caption{Summary of Automated Verification and Chaos Tests}
+\begin{tabularx}{\linewidth}{@{}l X c@{}}
+\toprule
+\textbf{Test Suite / Case} & \textbf{Verification Procedure \& Observed Behavior} & \textbf{Status} \\
+\midrule
+\texttt{TestStorageEngine} & Appended 50 records with 512B segment cap (verifying segment rolling), enforced HW=19 isolation, closed and reopened log to verify full crash recovery. & \color{passgreen}\textbf{PASS} \\
+\addlinespace
+\texttt{TestCoordinatorAndFailover} & Registered 3 brokers, created 2-partition topic, stopped heartbeats for leader, verified failover + epoch increment ($1 \to 2$), verified group rebalance and offset commit/fetch. & \color{passgreen}\textbf{PASS} \\
+\addlinespace
+\textbf{Test 1: Durability \& Failover} & Produced 100 numbered records to \texttt{durability-topic} ($RF=2$). Killed active leader \texttt{broker-1} via \texttt{SIGKILL}. Coordinator promoted \texttt{broker-2} (Epoch 2). Fetched all 100 records (offsets 0..99, HW=99) with \textbf{0 lost records}. & \color{passgreen}\textbf{PASS} \\
+\addlinespace
+\textbf{Test 2: Epoch Fencing} & Froze \texttt{broker-1} via \texttt{SIGSTOP}. Coordinator promoted \texttt{broker-2} (Epoch 2). Revived zombie \texttt{broker-1} via \texttt{SIGCONT}. Stale Epoch 1 write to \texttt{broker-1} was rejected (\texttt{NOT\_LEADER}); Epoch 2 write to \texttt{broker-2} succeeded. & \color{passgreen}\textbf{PASS} \\
+\addlinespace
+\textbf{Test 3: Consumer Rebalance} & Joined \texttt{consumer-1} and \texttt{consumer-2} (partitions split \texttt{[0]} and \texttt{[1]}). Committed offset 14 on P0, stopped \texttt{consumer-1}. Rebalanced both partitions to \texttt{consumer-2}, which resumed at offset 15 and read records 15..29. & \color{passgreen}\textbf{PASS} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Short CLI Demo Walkthrough}
+The following commands demonstrate starting the cluster, inspecting ISR metadata, producing keyed events, and running a consumer group:
+\begin{lstlisting}[language=bash]
+# 1. Start the coordinator (:8000) and 3 brokers (:9091, :9092, :9093)
+./scripts/cluster.py start
+
+# 2. Create a replicated topic and inspect leader/ISR placement
+./bin/kafka-cli create-topic -topic demo-stream -partitions 3 -rf 2
+./bin/kafka-cli metadata
+# Output:
+#   Partition 0 | Leader: broker-1 (Epoch 1) | Replicas: [broker-1 broker-2] | ISR: [broker-1 broker-2]
+#   Partition 1 | Leader: broker-2 (Epoch 1) | Replicas: [broker-2 broker-3] | ISR: [broker-2 broker-3]
+#   Partition 2 | Leader: broker-3 (Epoch 1) | Replicas: [broker-3 broker-1] | ISR: [broker-3 broker-1]
+
+# 3. Produce keyed events (all "user-123" events deterministically hit Partition 2)
+./bin/kafka-cli produce -topic demo-stream -key user-123 -value '{"event":"login"}'
+./bin/kafka-cli produce -topic demo-stream -key user-123 -value '{"event":"purchase"}'
+
+# 4. Run the full verification & benchmark suite
+.venv/bin/python tests/run_all_tests.py
+\end{lstlisting}
+
+% ---------------------------------------------------------
+% 5. PERFORMANCE & RECOVERY EVALUATION
+% ---------------------------------------------------------
+\section{Performance \& Recovery-Time Evaluation}
+Benchmarks were executed via \texttt{tests/benchmark.py} on local SSD/HDD storage with strict \texttt{fsync()} enabled on every \texttt{Produce} batch (batch size = 50 records, replication factor = 2, 1200 records per run).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\linewidth]{tests/benchmark_results.png}
+    \caption{Measured produce throughput, indexed fetch throughput, partition scaling, and fault-recovery latencies.}
+    \label{fig:bench}
+\end{figure}
+
+\subsection{Throughput Across Message Sizes (3 Partitions)}
+\begin{table}[H]
+\centering
+\caption{Throughput by Payload Size (Batch Size = 50, FsyncOnCommit = true)}
+\begin{tabular}{rrrrr}
+\toprule
+\textbf{Payload Size} & \textbf{Produce (rec/s)} & \textbf{Produce (MB/s)} & \textbf{Fetch (rec/s)} & \textbf{Fetch (MB/s)} \\
+\midrule
+256 B  & 792.1 & 0.19 & 169,048.0 & 41.27 \\
+1024 B & 875.3 & 0.85 & 276,422.6 & 269.94 \\
+4096 B & 759.9 & 2.97 & 169,372.6 & 661.61 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Throughput Across Partition Counts (1\,KB Payload)}
+\begin{table}[H]
+\centering
+\caption{Throughput Scaling by Partition Count (1024 B Payload, Batch Size = 50)}
+\begin{tabular}{rrrrr}
+\toprule
+\textbf{Partitions} & \textbf{Produce (rec/s)} & \textbf{Produce (MB/s)} & \textbf{Fetch (rec/s)} & \textbf{Fetch (MB/s)} \\
+\midrule
+1 & 988.5 & 0.97 & 182,625.5 & 178.35 \\
+3 & 819.3 & 0.80 &  98,094.8 &  95.80 \\
+6 & 689.8 & 0.67 & 123,371.6 & 120.48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Performance Analysis:}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Produce Bottleneck (Synchronous \texttt{fsync}):} Because each \texttt{Produce} call synchronously invokes \texttt{os.File.Sync()} before returning to the single sequential client, produce throughput is bounded by disk sync latency ($\sim 15-18$ batches/s $\times 50 \approx 750-988\text{ rec/s}$). With larger 4\,KB payloads, write bandwidth increases linearly from $0.19\text{ MB/s}$ to $2.97\text{ MB/s}$. When adding partitions for a single sequential producer, cross-broker/file cache switching slightly lowers single-thread throughput ($988.5 \to 689.8\text{ rec/s}$), whereas concurrent multi-producer workloads benefit from parallel partition leaders.
+    \item \textbf{High-Speed Indexed Reads:} Fetch throughput leverages OS page-cache hits and sparse index lookups, achieving \textbf{276,422 rec/s} at 1\,KB and \textbf{661.61 MB/s} at 4\,KB.
+\end{itemize}
+
+\subsection{Fault-Recovery \& Rebalance Latencies}
+\begin{table}[H]
+\centering
+\caption{Measured Cluster Recovery and Rebalance Times}
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Recovery Scenario} & \textbf{Trial 1 / Samples} & \textbf{Trial 2} & \textbf{Mean Latency} \\
+\midrule
+Leader Failover (Kill $\to$ New Leader Produce) & 2170.4 ms & 2014.3 ms & \textbf{2092.4 ms} \\
+Consumer Group Rebalance + Offset Resume & \multicolumn{2}{c}{3 trials (leave $\to$ rejoin $\to$ fetch)} & \textbf{0.9 ms} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The mean leader failover recovery time of \textbf{2092.4\,ms} aligns tightly with the configured \textbf{2000\,ms lease TTL}, adding less than 100\,ms of overhead for monitor detection, epoch promotion, and client metadata refresh. Consumer group rebalancing and offset resumption complete in under \textbf{1\,ms}.
+
+% ---------------------------------------------------------
+% 6. CONCLUSION
+% ---------------------------------------------------------
+\section{Conclusion \& Future Improvements}
+Kafka-Lite successfully demonstrates the foundational primitives of a distributed event streaming engine: segmented persistent storage with sparse indexing, deterministic key-based routing, leader-follower ISR replication with High Watermark isolation, lease- and epoch-fenced leader election, and self-healing consumer groups.
+
+\noindent\textbf{Future Enhancements:}
+\begin{itemize}[leftmargin=1.5em]
+    \item Replicating coordinator metadata across a 3-node HashiCorp Raft or \texttt{etcd} quorum so the coordinator itself tolerates node failures without a single point of failure.
+    \item Implementing group-commit batching (amortizing \texttt{fsync()} across concurrent client writes) to boost durable produce throughput by an order of magnitude.
+    \item Adding background log compaction and retention-based segment deletion.
+\end{itemize}
+
+% ---------------------------------------------------------
+% 7. SUBMISSION FILE MANIFEST
+% ---------------------------------------------------------
+\section{Submission Package \& File Manifest}
+All deliverables are packaged inside \texttt{Team\_3\_Project\_28\_Submission.zip}:
+
+\begin{table}[H]
+\centering
+\caption{Project Submission Deliverables and Source Layout}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Path / File} & \textbf{Purpose} \\
+\midrule
+\texttt{Final\_Report.pdf} & Complete technical report with diagrams, design decisions, and evaluation \\
+\texttt{Presentation.pptx} & 7-slide widescreen presentation deck (5--10 min talk) \\
+\texttt{README.md} & Build, cluster quickstart, CLI demo, and automated test instructions \\
+\texttt{api/proto/eventlog.proto} & gRPC \& Protocol Buffer API contracts \\
+\texttt{cmd/\{broker,coordinator,cli\}} & Standalone Go binaries for daemon nodes and CLI client \\
+\texttt{pkg/storage/} & Segmented commit log, sparse binary-search index, CRC32 framing \\
+\texttt{pkg/consensus/} & Lease management, leader failover, epoch fencing, consumer groups \\
+\texttt{pkg/broker/} & gRPC server, ISR follower sync loop, High Watermark computation \\
+\texttt{pkg/client/} & Go Producer (FNV-1a routing, auto-retry) and Consumer SDKs \\
+\texttt{scripts/cluster.py} & Multi-process cluster lifecycle orchestrator (\texttt{start}, \texttt{stop}, \texttt{kill}) \\
+\texttt{tests/} & Python gRPC client, chaos tests (Durability, Fencing, Rebalance), benchmarks \\
+\texttt{Dockerfile}, \texttt{docker-compose.yml} & Containerized 3-broker + coordinator cluster deployment \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\end{document}
